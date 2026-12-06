@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install lint tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Test install.sh
+        run: |
+          ./install.sh --bin-dir /tmp/agy-acc-bin
+          /tmp/agy-acc-bin/agy-acc --version
+          /tmp/agy-acc-bin/agy-acc --help
+          ./install.sh --bin-dir /tmp/agy-acc-bin --uninstall
+
+      - name: Lint and test package install
+        if: runner.os == 'Linux'
+        run: |
+          shellcheck install.sh
+          python3 -m pip install --no-deps .
+          agy-acc --version
+          agy-acc --help
+          set +e
+          agy-acc rm __nonexistent__ >/dev/null 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1

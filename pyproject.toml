@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-acc"
+version = "0.1.0"
+description = "Minimal OS-keyring account switcher for Google Antigravity CLI (agy) with official quota checks."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+keywords = ["antigravity", "agy", "cli", "keyring", "secret-service", "macos-keychain"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/ZreXoc/agy-acc"
+Repository = "https://github.com/ZreXoc/agy-acc"
+Issues = "https://github.com/ZreXoc/agy-acc/issues"
+
+[project.scripts]
+agy-acc = "agy_acc:cli"
+
+[tool.setuptools]
+py-modules = ["agy_acc"]
