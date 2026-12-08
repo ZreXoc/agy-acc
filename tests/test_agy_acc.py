@@ -425,6 +425,7 @@ attributes:
             self.meta,
             agy_version_fn=lambda: "1.5.22",
             procs_fn=list,
+            live_file_path=Path(self.tmpdir.name) / "missing-live",
             out=doc_out,
         )
         self.assertEqual(rc, 0)
@@ -440,6 +441,7 @@ attributes:
             self.meta,
             agy_version_fn=lambda: None,
             procs_fn=list,
+            live_file_path=Path(self.tmpdir.name) / "missing-live",
             out=bad_out,
         )
         self.assertEqual(rc_bad, 1)
@@ -452,6 +454,7 @@ attributes:
             self.meta,
             agy_version_fn=lambda: "1.5.22",
             procs_fn=list,
+            live_file_path=Path(self.tmpdir.name) / "missing-live",
             out=warn_out,
         )
         self.assertEqual(rc_warn, 0)
@@ -467,6 +470,203 @@ attributes:
             agy_acc.cli()
         self.assertEqual(ctx.exception.code, 1)
         self.assertEqual(err_buf.getvalue().strip(), "error: boom")
+
+    def test_file_token_store_round_trip_and_guards(self) -> None:
+        base = Path(self.tmpdir.name) / "file_store"
+        live = base / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        mirror = base / ".gemini" / "jetski-standalone-oauth-token"
+        vault = base / "state" / "tokens"
+        store = agy_acc.FileTokenStore(live_path=live, mirror_path=mirror, vault_dir=vault)
+
+        # Save, add (with cancel rollback), use, clear, rename, rm
+        agy_acc._atomic_write_bytes(live, self.blob_a1)
+        out = io.StringIO()
+        agy_acc.cmd_save(store, self.meta, "accA", note="ssh primary", out=out)
+        self.assertEqual(vault.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((vault / "accA").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(store.get(agy_acc.VAULT_SERVICE, "accA"), self.blob_a1)
+        self.assertFalse(mirror.exists())  # never created when absent
+
+        # Cancelled add restores live file
+        with self.assertRaises(agy_acc.AppError):
+            agy_acc.cmd_add(store, self.meta, "cancelled", check_procs=False, launch_fn=lambda: None, out=io.StringIO())
+        self.assertEqual(store.get(agy_acc.LIVE_SERVICE, agy_acc.LIVE_USER), self.blob_a1)
+
+        # Successful add saves second account
+        agy_acc.cmd_add(
+            store,
+            self.meta,
+            "accB",
+            check_procs=False,
+            launch_fn=lambda: agy_acc._atomic_write_bytes(live, self.blob_b),
+            out=out,
+        )
+        self.assertEqual(store.get(agy_acc.VAULT_SERVICE, "accB"), self.blob_b)
+
+        # Mirror file updated & cleaned only if pre-existing
+        agy_acc._atomic_write_bytes(mirror, b"stale")
+        agy_acc.cmd_use(store, "accA", check_procs=False, out=out)
+        self.assertEqual(live.read_bytes(), self.blob_a1)
+        self.assertEqual(mirror.read_bytes(), self.blob_a1)
+
+        agy_acc.cmd_rename(store, self.meta, "accB", "accB2", out=out)
+        self.assertEqual(store.list_users(agy_acc.VAULT_SERVICE), ["accA", "accB2"])
+
+        agy_acc.cmd_clear(store, check_procs=False, out=out)
+        self.assertFalse(live.exists())
+        self.assertFalse(mirror.exists())
+
+        agy_acc.cmd_rm(store, self.meta, "accB2", out=out)
+        self.assertEqual(store.list_users(agy_acc.VAULT_SERVICE), ["accA"])
+
+        # Path traversal rejected
+        with self.assertRaises(agy_acc.AppError):
+            store.get(agy_acc.VAULT_SERVICE, "..")
+        with self.assertRaises(agy_acc.AppError):
+            store.get(agy_acc.VAULT_SERVICE, "../escape")
+
+        # doctor validates FileTokenStore permissions
+        agy_acc._atomic_write_bytes(live, self.blob_a1)
+        doc_ok = io.StringIO()
+        self.assertEqual(
+            agy_acc.cmd_doctor(store, self.meta, agy_version_fn=lambda: "1.5.22", procs_fn=list, out=doc_ok),
+            0,
+        )
+        self.assertIn("FileTokenStore", doc_ok.getvalue())
+        self.assertIn("vault:    ok", doc_ok.getvalue())
+
+        os.chmod(vault / "accA", 0o644)
+        doc_bad = io.StringIO()
+        self.assertEqual(
+            agy_acc.cmd_doctor(store, self.meta, agy_version_fn=lambda: "1.5.22", procs_fn=list, out=doc_bad),
+            1,
+        )
+        self.assertIn("permissions 0644", doc_bad.getvalue())
+
+    def test_default_keyring_auto_selection(self) -> None:
+        home = Path(self.tmpdir.name) / "home"
+        live = agy_acc.default_live_token_path(home)
+
+        class FakeSecretTool(FakeKeyring):
+            pass
+
+        class FailingSecretTool(FakeKeyring):
+            def __init__(self) -> None:
+                raise agy_acc.AppError("secret-tool missing")
+
+        class LockedSecretTool(FakeKeyring):
+            def get(self, service: str, username: str) -> bytes | None:
+                raise agy_acc.AppError("dbus locked")
+
+        class FakeMac(FakeKeyring):
+            pass
+
+        class LockedMac(FakeKeyring):
+            def get(self, service: str, username: str) -> bytes | None:
+                raise agy_acc.AppError("keychain locked")
+
+        class StubFileStore(FakeKeyring):
+            pass
+
+        # 1. Forced file storage env var
+        kr = agy_acc.default_keyring(
+            env={"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FakeSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        # 2. Linux + SSH session selects FileTokenStore
+        kr = agy_acc.default_keyring(
+            env={"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FakeSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        # 3. Linux desktop with missing or locked secret-tool falls back to FileTokenStore
+        kr = agy_acc.default_keyring(
+            env={},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FailingSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        kr = agy_acc.default_keyring(
+            env={},
+            platform="linux",
+            home=home,
+            secret_tool_cls=LockedSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        # 4. Linux desktop with working keyring picks SecretTool
+        kr = agy_acc.default_keyring(
+            env={},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FakeSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, FakeSecretTool)
+
+        # 5. Linux desktop with empty keyring + existing live token file + no saved vault falls back to FileTokenStore
+        agy_acc._atomic_write_bytes(live, self.blob_a1)
+        kr = agy_acc.default_keyring(
+            env={},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FakeSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        # 6. Explicit --backend overrides auto-detection
+        kr = agy_acc.default_keyring(
+            "keyring",
+            env={"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FakeSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, FakeSecretTool)
+
+        kr = agy_acc.default_keyring(
+            "file",
+            env={},
+            platform="linux",
+            home=home,
+            secret_tool_cls=FakeSecretTool,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        # 7. macOS locked keychain falls back to FileTokenStore; unlocked keeps MacKeychain
+        kr = agy_acc.default_keyring(
+            env={},
+            platform="darwin",
+            home=home,
+            mac_keychain_cls=LockedMac,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, StubFileStore)
+
+        kr = agy_acc.default_keyring(
+            env={},
+            platform="darwin",
+            home=home,
+            mac_keychain_cls=FakeMac,
+            file_store_cls=StubFileStore,
+        )
+        self.assertIsInstance(kr, FakeMac)
 
 
 if __name__ == "__main__":

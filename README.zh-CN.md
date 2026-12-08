@@ -2,13 +2,13 @@
 
 [English](README.md)
 
-基于系统钥匙串的 Google Antigravity CLI（`agy`）多账号切换工具，调用官方 `agy usage --json` 查询配额，不向磁盘写入任何明文 token。
+支持系统钥匙串与 SSH 无头模式文件存储的 Google Antigravity CLI（`agy`）多账号切换工具，调用官方 `agy usage --json` 查询配额。
 
 ## 为什么用 agy-acc
 
 | 对比项 | `agy-acc` | `agy-swap` | 手动 `/logout` + `/login` |
 | --- | --- | --- | --- |
-| 凭据存储 | 仅系统钥匙串 | 默认明文 `vault.json`（`0600`），可选钥匙串 | 系统钥匙串（单槽位） |
+| 凭据存储 | 桌面端仅系统钥匙串；SSH/无头模式 `0600` 文件 | 默认明文 `vault.json`（`0600`），可选钥匙串 | 单槽位 |
 | 配额查询 | 调用官方 `agy usage --json` | 直接请求 Google 配额接口 | `agy usage` |
 | 运行依赖 | Python 3.10+ 标准库 | Go 二进制 | 无 |
 | 支持平台 | Linux、macOS | Linux、macOS、Windows | 全平台 |
@@ -16,7 +16,10 @@
 
 ## 工作原理
 
-- `agy` 将当前登录凭据保存在系统钥匙串的单一条目中（`service=gemini`、`username=antigravity`）。`agy-acc` 通过 `secret-tool`（Linux Secret Service）或 `security`（macOS Keychain）将该条目快照备份到 `service=agy-accounts`，全程通过 `stdin`/`stdout` 传递原始字节，token 不落地也不经过命令行参数。
+- `agy` 在桌面会话中将活跃 OAuth token 保存在系统钥匙串（`service=gemini`、`username=antigravity`），而在 SSH 或无可用钥匙串的服务器上会切换为文件存储（`~/.gemini/antigravity-cli/antigravity-oauth-token`，`0600`）。`agy-acc` 自动对齐这一行为：
+  - **钥匙串模式**（Linux 桌面 `secret-tool`、macOS `security`）：将账号快照保存在 `service=agy-accounts`，全程走 `stdin`/`stdout`，不向磁盘写明文 token。
+  - **文件模式**（SSH/无头 Linux、`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 或钥匙串未解锁）：管理 `~/.gemini/antigravity-cli/antigravity-oauth-token`（及已存在的 `jetski-standalone-oauth-token`），并将备份快照保存在 `${XDG_STATE_HOME:-~/.local/state}/agy-acc/tokens/`（目录 `0700`、文件 `0600`）。
+  - 可随时通过 `--backend auto|keyring|file` 或环境变量 `AGY_ACC_BACKEND` 覆盖自动选择。
 - 从已保存账号切出前，会自动把刷新后的最新 token 回存到原别名槽位；当前激活登录未保存时默认拒绝覆盖，需显式传 `-f`。
 - `agy-acc add` 会先保护当前账号，再仅清理本地激活槽位（不执行会吊销授权的 `/logout`），随后拉起 `agy` 完成新账号登录；若未完成登录直接退出，会自动恢复原账号。
 - 备注与配额缓存等非敏感信息保存在 `${XDG_STATE_HOME:-~/.local/state}/agy-acc/meta.json`（权限 `0600`）。
@@ -31,7 +34,7 @@
 
 - Python 3.10+
 - `PATH` 中已安装 `agy`（Antigravity CLI）
-- Linux：已安装 `secret-tool`（`libsecret`）且桌面钥匙串已解锁
+- Linux 桌面环境：`secret-tool`（`libsecret`）且桌面钥匙串已解锁；SSH / 无头服务器无需额外依赖
 - macOS：系统自带 `/usr/bin/security`
 
 ## 安装
@@ -81,6 +84,7 @@ agy-acc use main --kill-old
 
 | 命令 | 说明 |
 | --- | --- |
+| `agy-acc [--backend auto\|keyring\|file] <cmd>` | 手动指定凭据后端（也支持环境变量 `AGY_ACC_BACKEND`） |
 | `agy-acc [ls \| status] [--json]` | 查看当前登录、已保存账号、缓存配额与备注 |
 | `agy-acc save <alias> [-f] [--note TEXT]` | 将当前登录凭据保存为 `<alias>` |
 | `agy-acc add [alias] [-f] [--note TEXT]` | 保护当前账号，拉起 `agy` 登录新号并保存 |

@@ -2,13 +2,13 @@
 
 [中文](README.zh-CN.md)
 
-Minimal OS-keyring account switcher for Google Antigravity CLI (`agy`), with official `agy usage --json` quota checks and no plaintext token files.
+OS-keyring and SSH-file account switcher for Google Antigravity CLI (`agy`), with official `agy usage --json` quota checks.
 
 ## Why agy-acc
 
 | Capability | `agy-acc` | `agy-swap` | Manual `/logout` + `/login` |
 | --- | --- | --- | --- |
-| Token storage | OS keyring only | `vault.json` (`0600`) or OS keyring | OS keyring (single slot) |
+| Token storage | OS keyring (desktop) or `0600` files (SSH/headless) | `vault.json` (`0600`) or OS keyring | Single active slot |
 | Quota source | Official `agy usage --json` | Polls Google quota endpoint | `agy usage` |
 | Dependencies | Python 3.10+ stdlib | Go binary | None |
 | Platforms | Linux, macOS | Linux, macOS, Windows | All |
@@ -16,7 +16,10 @@ Minimal OS-keyring account switcher for Google Antigravity CLI (`agy`), with off
 
 ## How It Works
 
-- `agy` reads its active OAuth token from a single OS keyring entry (`service=gemini`, `username=antigravity`). `agy-acc` snapshots and restores that entry under `service=agy-accounts` via `secret-tool` (Linux Secret Service) or `security` (macOS Keychain), transferring raw bytes over `stdin`/`stdout` so tokens never hit disk or command arguments.
+- `agy` reads its active OAuth token from a single OS keyring entry (`service=gemini`, `username=antigravity`) on desktop sessions, or from `~/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`) in SSH/headless sessions where no unlocked keyring is used. `agy-acc` mirrors the same selection:
+  - **Keyring mode** (desktop Linux via `secret-tool`, macOS via `security`): snapshots tokens into `service=agy-accounts` via `stdin`/`stdout`, leaving no plaintext tokens on disk.
+  - **File mode** (SSH/headless Linux, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, or missing/locked keyring): manages `~/.gemini/antigravity-cli/antigravity-oauth-token` (plus existing `jetski-standalone-oauth-token`) and snapshots saved accounts under `${XDG_STATE_HOME:-~/.local/state}/agy-acc/tokens/` (`0700` dir, `0600` files).
+  - Override auto-detection anytime with `--backend auto|keyring|file` or `AGY_ACC_BACKEND`.
 - Before switching away from a recognized account, `agy-acc` saves any refreshed token back to its vault slot. Unsaved active logins are protected unless `-f` is passed.
 - `agy-acc add` protects the current account, clears only the local keyring slot (without running `/logout`, which revokes OAuth grants), launches `agy` for sign-in, and restores the previous account if you exit without completing login.
 - Non-sensitive account notes and cached `agy usage --json` snapshots live in `${XDG_STATE_HOME:-~/.local/state}/agy-acc/meta.json` (`0600`).
@@ -31,7 +34,7 @@ Minimal OS-keyring account switcher for Google Antigravity CLI (`agy`), with off
 
 - Python 3.10+
 - `agy` (Antigravity CLI) in `PATH`
-- Linux: `secret-tool` (`libsecret`) with an unlocked Secret Service keyring
+- Linux desktop: `secret-tool` (`libsecret`) with an unlocked Secret Service keyring; headless/SSH Linux needs no extra tools
 - macOS: `/usr/bin/security` (built-in)
 
 ## Install
@@ -81,6 +84,7 @@ agy-acc use main --kill-old
 
 | Command | Purpose |
 | --- | --- |
+| `agy-acc [--backend auto\|keyring\|file] <cmd>` | Override automatic credential backend (`AGY_ACC_BACKEND` also accepted) |
 | `agy-acc [ls \| status] [--json]` | Show active login, saved accounts, cached quotas, and notes |
 | `agy-acc save <alias> [-f] [--note TEXT]` | Save active login under `<alias>` |
 | `agy-acc add [alias] [-f] [--note TEXT]` | Protect current login, sign in via `agy`, and save new account |

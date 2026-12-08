@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Account manager for Antigravity CLI (agy) backed by the OS keyring."""
+"""Account manager for Antigravity CLI (agy) backed by OS keyring or file token store."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, TextIO
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 LIVE_SERVICE = "gemini"
 LIVE_USER = "antigravity"
@@ -55,6 +55,9 @@ class SecretToolKeyring:
         self.bin = shutil.which("secret-tool")
         if not self.bin:
             raise AppError("secret-tool not found in PATH.")
+
+    def describe(self) -> str:
+        return f"SecretToolKeyring ({self.bin})"
 
     def _run(self, args: list[str], input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run([self.bin, *args], check=False, input=input_bytes, capture_output=True)
@@ -190,6 +193,9 @@ class MacKeychainKeyring:
         if not self.bin:
             raise AppError("macOS 'security' CLI not found.")
 
+    def describe(self) -> str:
+        return f"MacKeychainKeyring ({self.bin})"
+
     def get(self, service: str, username: str) -> bytes | None:
         p = subprocess.run([self.bin, "find-generic-password", "-a", username, "-s", service, "-w"], check=False, capture_output=True)
         if p.returncode == 44:
@@ -228,18 +234,204 @@ class MacKeychainKeyring:
         return parse_mac_dump_keychain(p.stdout, service)
 
 
-def default_keyring() -> Keyring:
-    if sys.platform.startswith("linux"):
-        return SecretToolKeyring()
-    if sys.platform == "darwin":
-        return MacKeychainKeyring()
-    raise AppError(f"Unsupported platform {sys.platform!r}: requires Linux (secret-tool) or macOS (security).")
+def default_state_dir() -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home) if state_home else (Path.home() / ".local" / "state")
+    return base / "agy-acc"
 
 
 def default_meta_path() -> Path:
-    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
-    base = Path(state_home) if state_home else (Path.home() / ".local" / "state")
-    return base / "agy-acc" / "meta.json"
+    return default_state_dir() / "meta.json"
+
+
+def default_live_token_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def default_mirror_token_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".gemini" / "jetski-standalone-oauth-token"
+
+
+def is_ssh_session(env: Mapping[str, str] | None = None) -> bool:
+    e = os.environ if env is None else env
+    return any(bool((e.get(k) or "").strip()) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
+
+
+def force_file_storage(env: Mapping[str, str] | None = None) -> bool:
+    e = os.environ if env is None else env
+    val = (e.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") or "").strip().lower()
+    return bool(val) and val not in {"0", "false", "no"}
+
+
+def has_keyring_unavailable_marker(home: Path | None = None) -> bool:
+    h = home or Path.home()
+    return any(
+        p.exists()
+        for p in (
+            h / ".gemini" / "antigravity-cli" / "cache" / "antigravity-keyring-unavailable",
+            h / ".gemini" / "cache" / "antigravity-keyring-unavailable",
+        )
+    )
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, chmod_parent: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if chmod_parent:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class FileTokenStore:
+    """File-based credential store matching agy's SSH/headless token files."""
+
+    def __init__(
+        self,
+        *,
+        live_path: Path | None = None,
+        mirror_path: Path | None = None,
+        vault_dir: Path | None = None,
+    ) -> None:
+        self.live_path = live_path or default_live_token_path()
+        self.mirror_path = mirror_path or default_mirror_token_path()
+        self.vault_dir = vault_dir or (default_state_dir() / "tokens")
+
+    def describe(self) -> str:
+        return f"FileTokenStore ({self.live_path}, vault={self.vault_dir})"
+
+    def _vault_path(self, alias: str) -> Path:
+        validate_alias(alias)
+        if alias in {".", ".."}:
+            raise AppError(f"Invalid alias {alias!r}.")
+        path = self.vault_dir / alias
+        if path.parent != self.vault_dir:
+            raise AppError(f"Invalid alias {alias!r}.")
+        return path
+
+    @staticmethod
+    def _read_regular(path: Path) -> bytes | None:
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise AppError(f"Failed to read token file {path}: {exc}") from exc
+        return data or None
+
+    def get(self, service: str, username: str) -> bytes | None:
+        if (service, username) == (LIVE_SERVICE, LIVE_USER):
+            return self._read_regular(self.live_path) or self._read_regular(self.mirror_path)
+        if service == VAULT_SERVICE:
+            return self._read_regular(self._vault_path(username))
+        return None
+
+    def set(self, service: str, username: str, secret: bytes, label: str) -> None:
+        if not secret:
+            raise AppError("Refusing to store an empty credential.")
+        if (service, username) == (LIVE_SERVICE, LIVE_USER):
+            _atomic_write_bytes(self.live_path, secret, chmod_parent=False)
+            if self.mirror_path.exists() and not self.mirror_path.is_symlink():
+                _atomic_write_bytes(self.mirror_path, secret, chmod_parent=False)
+            return
+        if service == VAULT_SERVICE:
+            _atomic_write_bytes(self._vault_path(username), secret, chmod_parent=True)
+            return
+        raise AppError(f"Unsupported credential service {service!r}.")
+
+    def delete(self, service: str, username: str) -> None:
+        if (service, username) == (LIVE_SERVICE, LIVE_USER):
+            for path in (self.live_path, self.mirror_path):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            return
+        if service == VAULT_SERVICE:
+            try:
+                self._vault_path(username).unlink()
+            except FileNotFoundError:
+                pass
+
+    def list_users(self, service: str) -> list[str]:
+        if service != VAULT_SERVICE or not self.vault_dir.is_dir():
+            return []
+        users: list[str] = []
+        for entry in self.vault_dir.iterdir():
+            name = entry.name
+            if name.startswith(".") or name in {".", ".."}:
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if ALIAS_RE.fullmatch(name):
+                users.append(name)
+        return sorted(users)
+
+
+def default_keyring(
+    backend: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    home: Path | None = None,
+    secret_tool_cls: Callable[[], Keyring] = SecretToolKeyring,
+    mac_keychain_cls: Callable[[], Keyring] = MacKeychainKeyring,
+    file_store_cls: Callable[[], Keyring] = FileTokenStore,
+) -> Keyring:
+    e = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    mode = (backend or e.get("AGY_ACC_BACKEND") or "auto").strip().lower()
+    if mode not in {"auto", "keyring", "file"}:
+        raise AppError(f"Invalid backend {mode!r}: expected 'auto', 'keyring', or 'file'.")
+
+    if mode == "file":
+        return file_store_cls()
+    if mode == "keyring":
+        if plat.startswith("linux"):
+            return secret_tool_cls()
+        if plat == "darwin":
+            return mac_keychain_cls()
+        raise AppError(f"Unsupported platform {plat!r}: requires Linux (secret-tool) or macOS (security).")
+
+    if force_file_storage(e):
+        return file_store_cls()
+
+    live_file = default_live_token_path(home)
+    if plat.startswith("linux"):
+        if is_ssh_session(e) or has_keyring_unavailable_marker(home):
+            return file_store_cls()
+        try:
+            kr = secret_tool_cls()
+            active = kr.get(LIVE_SERVICE, LIVE_USER)
+        except AppError:
+            return file_store_cls()
+        if active is None and live_file.is_file() and not kr.list_users(VAULT_SERVICE):
+            return file_store_cls()
+        return kr
+
+    if plat == "darwin":
+        try:
+            kr = mac_keychain_cls()
+            active = kr.get(LIVE_SERVICE, LIVE_USER)
+        except AppError:
+            return file_store_cls()
+        if active is None and is_ssh_session(e) and live_file.is_file() and not kr.list_users(VAULT_SERVICE):
+            return file_store_cls()
+        return kr
+
+    return file_store_cls()
 
 
 class MetaStore:
@@ -263,24 +455,8 @@ class MetaStore:
         return {"accounts": accounts}
 
     def _save(self, data: dict[str, dict]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
-        fd, tmp_name = tempfile.mkstemp(prefix=".meta.", suffix=".tmp", dir=self.path.parent)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=True)
-                f.write("\n")
-            os.replace(tmp_name, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        raw = (json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        _atomic_write_bytes(self.path, raw, chmod_parent=True)
 
     def get(self, alias: str) -> dict:
         return dict(self._load()["accounts"].get(alias, {}))
@@ -1339,16 +1515,17 @@ def cmd_doctor(
     *,
     agy_version_fn: Callable[[], str | None] = probe_agy_version,
     procs_fn: Callable[[], list[ProcInfo]] = running_agy_procs,
+    live_file_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
     out: TextIO | None = None,
 ) -> int:
-    """Run read-only diagnostics on keyring backend, agy CLI, metadata store, and processes."""
+    """Run read-only diagnostics on credential store, agy CLI, metadata store, and processes."""
     out_s = sys.stdout if out is None else out
     problems = 0
-    backend_name = type(kr).__name__
-    backend_bin = getattr(kr, "bin", None)
-    backend_detail = f"{backend_name} ({backend_bin})" if backend_bin else backend_name
-    print(f"platform: {sys.platform}", file=out_s)
-    print(f"keyring:  ok  {backend_detail}", file=out_s)
+    plat_str = f"{sys.platform} (ssh)" if is_ssh_session(env) else sys.platform
+    storage_desc = kr.describe() if hasattr(kr, "describe") else type(kr).__name__
+    print(f"platform: {plat_str}", file=out_s)
+    print(f"storage:  ok  {storage_desc}", file=out_s)
 
     agy_ver = agy_version_fn()
     if agy_ver is None:
@@ -1369,6 +1546,36 @@ def cmd_doctor(
         print(f"active:   ok  {label} ({detail})", file=out_s)
 
     print(f"saved:    {len(saved)} account(s)", file=out_s)
+
+    if isinstance(kr, FileTokenStore):
+        if kr.live_path.exists():
+            lmode = kr.live_path.stat().st_mode & 0o777
+            if lmode & 0o077:
+                print(f"livefile: err {kr.live_path} permissions {lmode:04o} (expected 0600)", file=out_s)
+                problems += 1
+            else:
+                print(f"livefile: ok  {kr.live_path} ({lmode:04o})", file=out_s)
+        if kr.vault_dir.exists():
+            dmode = kr.vault_dir.stat().st_mode & 0o777
+            bad_files = []
+            for alias in saved:
+                vp = kr._vault_path(alias)
+                fmode = vp.stat().st_mode & 0o777
+                if fmode & 0o077:
+                    bad_files.append((vp, fmode))
+            if dmode & 0o077:
+                print(f"vault:    err {kr.vault_dir} permissions {dmode:04o} (expected 0700)", file=out_s)
+                problems += 1
+            elif bad_files:
+                vp, fmode = bad_files[0]
+                print(f"vault:    err {vp} permissions {fmode:04o} (expected 0600)", file=out_s)
+                problems += 1
+            else:
+                print(f"vault:    ok  {kr.vault_dir} ({dmode:04o}, {len(saved)} file(s))", file=out_s)
+    else:
+        lf = default_live_token_path() if live_file_path is None else live_file_path
+        if lf.is_file():
+            print(f"notice:   warn {lf} also exists; agy may prefer it over SSH or when keyring is bypassed", file=out_s)
 
     if not meta.path.exists():
         print(f"metadata: ok  {meta.path} (not created yet)", file=out_s)
@@ -1406,9 +1613,14 @@ def cmd_doctor(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agy-acc",
-        description="Manage Antigravity CLI (agy) accounts using the OS keyring.",
+        description="Manage Antigravity CLI (agy) accounts using OS keyring or SSH file storage.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "keyring", "file"],
+        help="Credential backend (auto, keyring, or file; overrides AGY_ACC_BACKEND).",
+    )
     sub = parser.add_subparsers(dest="cmd")
 
     p_ls = sub.add_parser("ls", aliases=["status"], help="Show active login, saved accounts, cached quotas, and notes (default).")
@@ -1459,7 +1671,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None, *, keyring_factory: Callable[[], Keyring] = default_keyring) -> int:
+def main(argv: list[str] | None = None, *, keyring_factory: Callable[[], Keyring] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cmd = args.cmd or "ls"
@@ -1467,7 +1679,7 @@ def main(argv: list[str] | None = None, *, keyring_factory: Callable[[], Keyring
     if cmd == "procs":
         return cmd_procs(kill=args.kill, kind=args.kind)
 
-    kr = keyring_factory()
+    kr = default_keyring(args.backend) if keyring_factory is None else keyring_factory()
     meta = MetaStore()
 
     if cmd in {"ls", "status"}:

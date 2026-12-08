@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-acc"
-version = "0.1.0"
-description = "Minimal OS-keyring account switcher for Google Antigravity CLI (agy) with official quota checks."
+version = "0.1.1"
+description = "OS-keyring and SSH-file account switcher for Google Antigravity CLI (agy) with official quota checks."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
