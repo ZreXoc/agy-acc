@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, TextIO
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 LIVE_SERVICE = "gemini"
 LIVE_USER = "antigravity"
@@ -305,9 +305,17 @@ class FileTokenStore:
         mirror_path: Path | None = None,
         vault_dir: Path | None = None,
     ) -> None:
-        self.live_path = live_path or default_live_token_path()
+        self.legacy_path = live_path or default_live_token_path()
+        self.unified_path = self.legacy_path.with_name(self.legacy_path.name + "-unified")
         self.mirror_path = mirror_path or default_mirror_token_path()
         self.vault_dir = vault_dir or (default_state_dir() / "tokens")
+
+    @property
+    def live_path(self) -> Path:
+        # The login subprocess can create the unified file during add.
+        if self.unified_path.is_file() and not self.unified_path.is_symlink():
+            return self.unified_path
+        return self.legacy_path
 
     def describe(self) -> str:
         return f"FileTokenStore ({self.live_path}, vault={self.vault_dir})"
@@ -333,7 +341,9 @@ class FileTokenStore:
 
     def get(self, service: str, username: str) -> bytes | None:
         if (service, username) == (LIVE_SERVICE, LIVE_USER):
-            return self._read_regular(self.live_path) or self._read_regular(self.mirror_path)
+            return (self._read_regular(self.unified_path)
+                    or self._read_regular(self.legacy_path)
+                    or self._read_regular(self.mirror_path))
         if service == VAULT_SERVICE:
             return self._read_regular(self._vault_path(username))
         return None
@@ -342,7 +352,16 @@ class FileTokenStore:
         if not secret:
             raise AppError("Refusing to store an empty credential.")
         if (service, username) == (LIVE_SERVICE, LIVE_USER):
-            _atomic_write_bytes(self.live_path, secret, chmod_parent=False)
+            try:
+                data = json.loads(secret)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("unified") is True:
+                target, stale = self.unified_path, self.legacy_path
+            else:
+                target, stale = self.legacy_path, self.unified_path
+            _atomic_write_bytes(target, secret)
+            stale.unlink(missing_ok=True)
             if self.mirror_path.exists() and not self.mirror_path.is_symlink():
                 _atomic_write_bytes(self.mirror_path, secret, chmod_parent=False)
             return
@@ -353,7 +372,7 @@ class FileTokenStore:
 
     def delete(self, service: str, username: str) -> None:
         if (service, username) == (LIVE_SERVICE, LIVE_USER):
-            for path in (self.live_path, self.mirror_path):
+            for path in (self.unified_path, self.legacy_path, self.mirror_path):
                 try:
                     path.unlink()
                 except FileNotFoundError:
@@ -408,7 +427,7 @@ def default_keyring(
     if force_file_storage(e):
         return file_store_cls()
 
-    live_file = default_live_token_path(home)
+    live_file = FileTokenStore(live_path=default_live_token_path(home)).live_path
     if plat.startswith("linux"):
         if is_ssh_session(e) or has_keyring_unavailable_marker(home):
             return file_store_cls()

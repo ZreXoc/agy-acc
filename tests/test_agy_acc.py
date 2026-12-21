@@ -471,6 +471,28 @@ attributes:
         self.assertEqual(ctx.exception.code, 1)
         self.assertEqual(err_buf.getvalue().strip(), "error: boom")
 
+    def test_unified_file_login_and_switch(self) -> None:
+        base = Path(self.tmpdir.name)
+        legacy = base / "antigravity-oauth-token"
+        unified = base / "antigravity-oauth-token-unified"
+        store = agy_acc.FileTokenStore(live_path=legacy, mirror_path=base / "mirror", vault_dir=base / "vault")
+        blob = b'{"unified":true,"id_token_email":"new@example.com"}'
+        opts = dict(check_procs=False, out=io.StringIO())
+        agy_acc.cmd_add(store, self.meta, "new", launch_fn=lambda: unified.write_bytes(blob), **opts)
+        self.assertEqual(store.get(agy_acc.VAULT_SERVICE, "new"), blob)
+        with self.assertRaises(agy_acc.AppError):
+            agy_acc.cmd_add(store, self.meta, "cancel", launch_fn=lambda: None, **opts)
+        self.assertEqual(unified.read_bytes(), blob)
+        store.set(agy_acc.VAULT_SERVICE, "old", self.blob_a1, "old")
+        agy_acc.cmd_use(store, "old", **opts)
+        self.assertFalse(unified.exists())
+        self.assertEqual(legacy.read_bytes(), self.blob_a1)
+        agy_acc.cmd_use(store, "new", **opts)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(unified.read_bytes(), blob)
+        agy_acc.cmd_clear(store, **opts)
+        self.assertFalse(unified.exists())
+
     def test_file_token_store_round_trip_and_guards(self) -> None:
         base = Path(self.tmpdir.name) / "file_store"
         live = base / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"

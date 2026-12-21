@@ -16,9 +16,9 @@ OS-keyring and SSH-file account switcher for Google Antigravity CLI (`agy`), wit
 
 ## How It Works
 
-- `agy` reads its active OAuth token from a single OS keyring entry (`service=gemini`, `username=antigravity`) on desktop sessions, or from `~/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`) in SSH/headless sessions where no unlocked keyring is used. `agy-acc` mirrors the same selection:
+- `agy` reads its active OAuth token from the OS keyring on desktop sessions or a file in SSH/headless sessions. `agy-acc` mirrors the same selection:
   - **Keyring mode** (desktop Linux via `secret-tool`, macOS via `security`): snapshots tokens into `service=agy-accounts` via `stdin`/`stdout`, leaving no plaintext tokens on disk.
-  - **File mode** (SSH/headless Linux, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, or missing/locked keyring): manages `~/.gemini/antigravity-cli/antigravity-oauth-token` (plus existing `jetski-standalone-oauth-token`) and snapshots saved accounts under `${XDG_STATE_HOME:-~/.local/state}/agy-acc/tokens/` (`0700` dir, `0600` files).
+  - **File mode** (SSH/headless Linux, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, or missing/locked keyring): reads `antigravity-oauth-token-unified` (agy 1.6.1) before `antigravity-oauth-token` in `~/.gemini/antigravity-cli/`, with an existing `jetski-standalone-oauth-token` as fallback. Saved accounts live under `${XDG_STATE_HOME:-~/.local/state}/agy-acc/tokens/` (`0700` dir, `0600` files).
   - Override auto-detection anytime with `--backend auto|keyring|file` or `AGY_ACC_BACKEND`.
 - Before switching away from a recognized account, `agy-acc` saves any refreshed token back to its vault slot. Unsaved active logins are protected unless `-f` is passed.
 - `agy-acc add` protects the current account, clears only the local keyring slot (without running `/logout`, which revokes OAuth grants), launches `agy` for sign-in, and restores the previous account if you exit without completing login.

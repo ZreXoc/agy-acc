@@ -16,9 +16,9 @@
 
 ## 工作原理
 
-- `agy` 在桌面会话中将活跃 OAuth token 保存在系统钥匙串（`service=gemini`、`username=antigravity`），而在 SSH 或无可用钥匙串的服务器上会切换为文件存储（`~/.gemini/antigravity-cli/antigravity-oauth-token`，`0600`）。`agy-acc` 自动对齐这一行为：
+- `agy` 在桌面会话中将活跃 OAuth token 保存在系统钥匙串，在 SSH 或无可用钥匙串的服务器上使用文件存储。`agy-acc` 自动对齐这一行为：
   - **钥匙串模式**（Linux 桌面 `secret-tool`、macOS `security`）：将账号快照保存在 `service=agy-accounts`，全程走 `stdin`/`stdout`，不向磁盘写明文 token。
-  - **文件模式**（SSH/无头 Linux、`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 或钥匙串未解锁）：管理 `~/.gemini/antigravity-cli/antigravity-oauth-token`（及已存在的 `jetski-standalone-oauth-token`），并将备份快照保存在 `${XDG_STATE_HOME:-~/.local/state}/agy-acc/tokens/`（目录 `0700`、文件 `0600`）。
+  - **文件模式**（SSH/无头 Linux、`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 或钥匙串未解锁）：在 `~/.gemini/antigravity-cli/` 下优先读取 `antigravity-oauth-token-unified`（agy 1.6.1），再查找旧版 `antigravity-oauth-token`，最后回退到已有的 `jetski-standalone-oauth-token`。账号快照保存在 `${XDG_STATE_HOME:-~/.local/state}/agy-acc/tokens/`（目录 `0700`、文件 `0600`）。
   - 可随时通过 `--backend auto|keyring|file` 或环境变量 `AGY_ACC_BACKEND` 覆盖自动选择。
 - 从已保存账号切出前，会自动把刷新后的最新 token 回存到原别名槽位；当前激活登录未保存时默认拒绝覆盖，需显式传 `-f`。
 - `agy-acc add` 会先保护当前账号，再仅清理本地激活槽位（不执行会吊销授权的 `/logout`），随后拉起 `agy` 完成新账号登录；若未完成登录直接退出，会自动恢复原账号。
